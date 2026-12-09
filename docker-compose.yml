@@ -1,0 +1,15 @@
+# MOM (RabbitMQ) + porta de entrada RPC. Rodar na máquina "remota".
+services:
+  rabbitmq:
+    image: rabbitmq:4-management
+    hostname: mom            # nome fixo: o RabbitMQ grava os dados por hostname
+    ports:
+      - "5672:5672"          # AMQP (mediador assina por aqui)
+      - "15672:15672"        # painel web: http://IP:15672  (ppd / ppd)
+    environment:
+      RABBITMQ_DEFAULT_USER: ppd
+      RABBITMQ_DEFAULT_PASS: ppd
+    volumes:
+      - dados_mom:/var/lib/rabbitmq
+volumes:
+  dados_mom:
