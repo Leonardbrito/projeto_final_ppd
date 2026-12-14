@@ -112,6 +112,69 @@ todos.
 | Exibir | `app/janela_usuario.py:123-132` | `tratar()` | Na thread da interface, escreve na tela (azul se for a própria, verde se for de outro), com `escape()`. |
 | Sair | `app/servidor_chat.py:75-81` | `finally` de `_atender()` | Fecha o socket, remove o usuário do dicionário e avisa os demais ("X saiu"). |
 
+## Pipeline completo: de "ola" ao alerta no Mediador
+
+Qualquer mensagem percorre a **parte comum** (1 a 10). O caminho só se divide
+quando o Espião inspeciona o texto: sem palavra suspeita, termina ali (**A**); com
+palavra suspeita, segue pelo RPC e pelo MOM até o Mediador (**B**).
+
+```
+                                    ┌─► Usuário 1 (tela)
+Usuário 1 ─TCP─► Espião ─difunde─►  ├─► Usuário 2 (tela)
+ "ola"            │                 └─► (todos, inclusive quem enviou)
+                  │
+                  └─► inspeciona ─► sem palavra suspeita ─► FIM
+                              │
+                              └─► com palavra suspeita ─RPC─► servidor RPC ─► RabbitMQ ─► Mediador
+```
+
+**Parte comum (qualquer mensagem, inclusive "ola")**
+
+| # | Arquivo : linha | Thread | O que faz |
+|---|---|---|---|
+| 1 | `app/janela_usuario.py:142-147` `enviar()` | Interface do Usuário | Monta `{"tipo":"msg","texto":"ola"}` e chama `protocolo.enviar`. |
+| 2 | `app/protocolo.py:18-20` `enviar()` | Interface do Usuário | Dicionário → JSON + `\n` → bytes UTF-8 → `sock.sendall`. |
+| 3 | Rede TCP | n/a | Os bytes viajam do socket do Usuário ao do Espião (porta 5000). |
+| 4 | `app/servidor_chat.py:64-67` laço em `_atender()` | `_atender` (uma por usuário) | `receber()` lê até o `\n`. Tipo errado ou texto vazio é descartado. |
+| 5 | `app/servidor_chat.py:68` | `_atender` | Carimba a hora do servidor. |
+| 6 | `app/servidor_chat.py:70-71, 90-96` `_difundir()` | `_atender` | Monta `{"tipo":"msg","de":...,"texto":...,"hora":...}` e envia a **todos** os sockets, dentro do `Lock`. |
+| 7 | `app/janela_usuario.py:98-99` → `:123-132` | `_rede` → interface | Cada Usuário recebe o JSON, emite o signal `recebido`, e `tratar()` escreve na tela (azul a própria, verde a dos outros). |
+| 8 | `app/servidor_chat.py:72` `ao_mensagem` | `_atender` | Entrega `(nome, texto, hora)` ao Espião. A função é `mensagem.emit` (`janela_espiao.py:88`), então vira um signal e atravessa para a interface do Espião. |
+| 9 | `app/janela_espiao.py:120-121` `inspecionar()` | Interface do Espião | Chama `detector.encontrar(texto, palavras)`. |
+| 10 | `app/detector.py:12-19` `encontrar()` | Interface do Espião | Tira acentos e maiúsculas e busca a **palavra inteira** (`arma` não casa com `armário`). Devolve as palavras achadas. |
+
+**Caminho A: "ola" (nada suspeito)**
+
+| # | Arquivo : linha | O que faz |
+|---|---|---|
+| 11A | `app/janela_espiao.py:122-123, 129` | `achadas` vem vazia: o Espião só escreve a linha normal na própria tela. **Fim.** Nada sai para o RPC nem para o RabbitMQ. |
+
+**Caminho B: "tem uma bomba aqui" (suspeita)**
+
+| # | Arquivo : linha | Thread | O que faz |
+|---|---|---|---|
+| 11B | `app/janela_espiao.py:124-129` | Interface do Espião | `achadas = ["bomba"]`. A linha fica em vermelho com `⚠` e a palavra, e chama `publicador.publicar({"usuario","texto","hora","palavras"})`. |
+| 12 | `app/cliente_rpc.py:23-24` `publicar()` | Interface do Espião | Só põe o alerta numa `queue.Queue` local e **retorna**: a tela nunca espera pela rede. |
+| 13 | `app/cliente_rpc.py:26-34` `_trabalhar()` | Thread do RPC | Tira o alerta da fila e faz `remoto.publicar(notificacao)` por XML-RPC (porta 8000, timeout de 8 s). |
+| 14 | `app/servidor_rpc.py:19-22` `publicar()` | Servidor RPC (máquina do MOM) | Recebe o dicionário, chama `mom.publicar` e imprime `publicado no tópico: {...}`. |
+| 15 | `app/mom.py:31-44` `publicar()` | Servidor RPC | Conexão AMQP, garante exchange e fila, `confirm_delivery` e `basic_publish` com a chave `alerta.suspeito` e `Persistent`. |
+| 16 | RabbitMQ | Broker | O exchange `chat.monitoramento` compara a chave `alerta.suspeito` com o binding `alerta.#` e **copia o alerta** para `fila.<mediador>`, gravando em disco. |
+| 17 | `app/assinante.py:37-52` `_consumir()` | `Assinante` | O broker empurra a mensagem. Decodifica o JSON, emite o signal `alerta` e **só depois** faz `basic_ack`. |
+| 18 | `app/janela_mediador.py:75` `mostrar()` | Interface do Mediador | Insere a linha na tabela. |
+
+Falhas no caminho B: se o RPC falhar (por exemplo, erro 111 com o servidor RPC
+fora do ar), o Espião mostra "Falha no RPC... Nova tentativa em 3 s" e reenvia o
+mesmo alerta até conseguir (`cliente_rpc.py:39-42`). Se o Mediador estiver
+fechado, o passo 16 mantém o alerta em `fila.mediador` até ele voltar.
+
+Duas coisas para deixar claras:
+
+1. **O usuário recebe a mensagem antes da inspeção.** A difusão (passo 6) vem
+   antes do `ao_mensagem` (passo 8), e o chat não espera nem o detector nem o
+   RPC. Um MOM fora do ar nunca atrasa a conversa.
+2. **Cada etapa traduz o mesmo dado:** dicionário → JSON em bytes (socket) →
+   chamada de função (RPC) → mensagem persistente (AMQP) → linha na tabela.
+
 ## Decisões de projeto
 
 - **Delimitação no TCP:** o TCP é um fluxo de bytes; o `\n` separa as mensagens.
