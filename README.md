@@ -71,6 +71,47 @@ Em uma única máquina, os endereços padrão (`127.0.0.1`) já funcionam.
 5. O RabbitMQ copia o alerta para a fila de cada mediador inscrito (`alerta.#`).
 6. O Mediador recebe, mostra na tabela e confirma (`ack`).
 
+## Como o chat funciona (Usuário ↔ Usuário)
+
+Os usuários **não se conectam entre si**: a topologia é em estrela. Cada um abre
+um socket TCP só com o Espião, que mantém o dicionário `nome → socket` e
+retransmite cada mensagem a todos, inclusive a quem enviou. É assim que a
+mensagem aparece na tela do remetente: o cliente não a desenha localmente.
+
+```
+Usuário 1 ─┐
+           ├─► Espião (servidor_chat) ─► reenvia a TODOS os sockets conectados
+Usuário 2 ─┘
+```
+
+Tipos de mensagem (JSON em uma linha, terminada por `\n`):
+
+| Sentido | Tipo | Campos |
+|---|---|---|
+| Usuário → Espião | `entrar` | `nome` |
+| Usuário → Espião | `msg` | `texto` |
+| Espião → Usuário | `msg` | `de`, `texto`, `hora` |
+| Espião → Usuário | `sistema` | `texto` ("X entrou", "X saiu") |
+| Espião → Usuário | `usuarios` | `lista` (nomes conectados) |
+| Espião → Usuário | `erro` | `texto` (ex.: nome já em uso) |
+
+Não há mensagem privada: o protocolo não tem destinatário, e toda `msg` vai para
+todos.
+
+| Etapa | Arquivo : linha | Função | O que faz |
+|---|---|---|---|
+| Conectar | `app/janela_usuario.py:87-92` | `_rede()` | Thread do cliente: `create_connection` ao Espião e envio de `{"tipo":"entrar","nome":...}`. |
+| Aceitar | `app/servidor_chat.py:34-41` | `_aceitar()` | Laço de `accept()`; cada conexão ganha uma thread `_atender`. |
+| Registrar | `app/servidor_chat.py:52-59` | `_atender()` | Dentro do `Lock`, recusa nome repetido (`erro`) ou guarda `_clientes[nome] = sock`. |
+| Avisar | `app/servidor_chat.py:83-88` | `_anunciar()` | Envia a todos "X entrou" (`sistema`) e a lista atualizada (`usuarios`). |
+| Enviar | `app/janela_usuario.py:142-150` | `enviar()` | Monta `{"tipo":"msg","texto":...}` (máx. 2000 caracteres) e envia pelo socket. |
+| Receber no servidor | `app/servidor_chat.py:64-71` | laço em `_atender()` | Lê a `msg`, descarta tipo inválido ou texto vazio, acrescenta `de` e `hora`. |
+| Retransmitir | `app/servidor_chat.py:90-96` | `_difundir()` | Percorre todos os sockets, dentro do `Lock`, e envia a mensagem a cada um. |
+| Inspecionar | `app/servidor_chat.py:72` | `ao_mensagem` | Entrega o texto ao Espião para o detector. Roda **depois** da difusão, que não espera a checagem. |
+| Receber no cliente | `app/janela_usuario.py:98-99` | `_rede()` | Laço `for dados in receber(sock)`; cada mensagem vira um *signal* (`recebido.emit`). |
+| Exibir | `app/janela_usuario.py:123-132` | `tratar()` | Na thread da interface, escreve na tela (azul se for a própria, verde se for de outro), com `escape()`. |
+| Sair | `app/servidor_chat.py:75-81` | `finally` de `_atender()` | Fecha o socket, remove o usuário do dicionário e avisa os demais ("X saiu"). |
+
 ## Decisões de projeto
 
 - **Delimitação no TCP:** o TCP é um fluxo de bytes; o `\n` separa as mensagens.
