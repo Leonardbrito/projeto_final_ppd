@@ -100,17 +100,17 @@ todos.
 
 | Etapa | Arquivo : linha | Função | O que faz |
 |---|---|---|---|
-| Conectar | `app/janela_usuario.py:87-92` | `_rede()` | Thread do cliente: `create_connection` ao Espião e envio de `{"tipo":"entrar","nome":...}`. |
-| Aceitar | `app/servidor_chat.py:34-41` | `_aceitar()` | Laço de `accept()`; cada conexão ganha uma thread `_atender`. |
-| Registrar | `app/servidor_chat.py:52-59` | `_atender()` | Dentro do `Lock`, recusa nome repetido (`erro`) ou guarda `_clientes[nome] = sock`. |
-| Avisar | `app/servidor_chat.py:83-88` | `_anunciar()` | Envia a todos "X entrou" (`sistema`) e a lista atualizada (`usuarios`). |
-| Enviar | `app/janela_usuario.py:142-150` | `enviar()` | Monta `{"tipo":"msg","texto":...}` (máx. 2000 caracteres) e envia pelo socket. |
-| Receber no servidor | `app/servidor_chat.py:64-71` | laço em `_atender()` | Lê a `msg`, descarta tipo inválido ou texto vazio, acrescenta `de` e `hora`. |
-| Retransmitir | `app/servidor_chat.py:90-96` | `_difundir()` | Percorre todos os sockets, dentro do `Lock`, e envia a mensagem a cada um. |
-| Inspecionar | `app/servidor_chat.py:72` | `ao_mensagem` | Entrega o texto ao Espião para o detector. Roda **depois** da difusão, que não espera a checagem. |
-| Receber no cliente | `app/janela_usuario.py:98-99` | `_rede()` | Laço `for dados in receber(sock)`; cada mensagem vira um *signal* (`recebido.emit`). |
-| Exibir | `app/janela_usuario.py:123-132` | `tratar()` | Na thread da interface, escreve na tela (azul se for a própria, verde se for de outro), com `escape()`. |
-| Sair | `app/servidor_chat.py:75-81` | `finally` de `_atender()` | Fecha o socket, remove o usuário do dicionário e avisa os demais ("X saiu"). |
+| Conectar | `app/janela_usuario.py:87-92` | `_rede()` | Quando o usuário clica em Conectar, uma thread própria abre a conexão TCP com o Espião e envia uma mensagem de entrada com o nome escolhido. Isso roda fora da thread da tela, para a janela não travar. |
+| Aceitar | `app/servidor_chat.py:34-41` | `_aceitar()` | O Espião fica esperando novas conexões. A cada usuário que chega, ele cria uma thread só para atender aquele usuário. |
+| Registrar | `app/servidor_chat.py:52-59` | `_atender()` | O Espião verifica se o nome já está em uso. Se estiver, responde com um erro e encerra a conexão. Se estiver livre, guarda o nome junto com o socket do usuário. Essa verificação fica dentro de um Lock, para dois usuários não entrarem com o mesmo nome ao mesmo tempo. |
+| Avisar | `app/servidor_chat.py:83-88` | `_anunciar()` | Depois de aceitar o usuário, o Espião avisa todos que ele entrou e envia a lista atualizada de quem está conectado. |
+| Enviar | `app/janela_usuario.py:142-150` | `enviar()` | Quando o usuário envia uma mensagem, o cliente monta um pacote com o tipo mensagem e o texto, limitado a 2000 caracteres, e o manda pelo socket. |
+| Receber no servidor | `app/servidor_chat.py:64-71` | laço em `_atender()` | A thread daquele usuário lê a mensagem que chegou. Se o tipo for inválido ou o texto estiver vazio, ela é descartada. Caso contrário, o servidor acrescenta quem enviou e a hora. |
+| Retransmitir | `app/servidor_chat.py:90-96` | `_difundir()` | O Espião percorre todos os usuários conectados e envia a mensagem a cada um, inclusive a quem enviou. Isso é feito dentro de um Lock, para duas mensagens não se misturarem no mesmo socket. |
+| Inspecionar | `app/servidor_chat.py:72` | `ao_mensagem` | Logo depois de retransmitir, o Espião entrega o texto à própria interface para procurar palavras suspeitas. Como isso vem depois da retransmissão, a conversa não espera pela checagem. |
+| Receber no cliente | `app/janela_usuario.py:98-99` | `_rede()` | A thread de rede de cada usuário fica lendo o que chega do Espião. Cada mensagem recebida vira um sinal do Qt, que leva o dado até a thread da interface. |
+| Exibir | `app/janela_usuario.py:123-132` | `tratar()` | A thread da interface escreve a mensagem na tela: em azul, se for do próprio usuário, e em verde, se for de outro. O texto é escapado para nunca ser interpretado como HTML. |
+| Sair | `app/servidor_chat.py:75-81` | `finally` de `_atender()` | Quando a conexão termina, o Espião fecha o socket, remove o usuário da lista e avisa os demais que ele saiu. |
 
 ## Pipeline completo: de "ola" ao alerta no Mediador
 
@@ -132,35 +132,35 @@ Usuário 1 ─TCP─► Espião ─difunde─►  ├─► Usuário 2 (tela)
 
 | # | Arquivo : linha | Thread | O que faz |
 |---|---|---|---|
-| 1 | `app/janela_usuario.py:142-147` `enviar()` | Interface do Usuário | Monta `{"tipo":"msg","texto":"ola"}` e chama `protocolo.enviar`. |
-| 2 | `app/protocolo.py:18-20` `enviar()` | Interface do Usuário | Dicionário → JSON + `\n` → bytes UTF-8 → `sock.sendall`. |
-| 3 | Rede TCP | n/a | Os bytes viajam do socket do Usuário ao do Espião (porta 5000). |
-| 4 | `app/servidor_chat.py:64-67` laço em `_atender()` | `_atender` (uma por usuário) | `receber()` lê até o `\n`. Tipo errado ou texto vazio é descartado. |
-| 5 | `app/servidor_chat.py:68` | `_atender` | Carimba a hora do servidor. |
-| 6 | `app/servidor_chat.py:70-71, 90-96` `_difundir()` | `_atender` | Monta `{"tipo":"msg","de":...,"texto":...,"hora":...}` e envia a **todos** os sockets, dentro do `Lock`. |
-| 7 | `app/janela_usuario.py:98-99` → `:123-132` | `_rede` → interface | Cada Usuário recebe o JSON, emite o signal `recebido`, e `tratar()` escreve na tela (azul a própria, verde a dos outros). |
-| 8 | `app/servidor_chat.py:72` `ao_mensagem` | `_atender` | Entrega `(nome, texto, hora)` ao Espião. A função é `mensagem.emit` (`janela_espiao.py:88`), então vira um signal e atravessa para a interface do Espião. |
-| 9 | `app/janela_espiao.py:120-121` `inspecionar()` | Interface do Espião | Chama `detector.encontrar(texto, palavras)`. |
-| 10 | `app/detector.py:12-19` `encontrar()` | Interface do Espião | Tira acentos e maiúsculas e busca a **palavra inteira** (`arma` não casa com `armário`). Devolve as palavras achadas. |
+| 1 | `app/janela_usuario.py:142-147` `enviar()` | Interface do Usuário | O usuário digita e envia. O programa monta um pacote com o tipo mensagem e o texto, e chama a função que envia pelo socket. |
+| 2 | `app/protocolo.py:18-20` `enviar()` | Interface do Usuário | O pacote é convertido em texto JSON, recebe uma quebra de linha no final para marcar onde a mensagem termina, é transformado em bytes e enviado pelo TCP. |
+| 3 | Rede TCP | n/a | Os bytes viajam pela rede, do socket do usuário até o socket do Espião, na porta 5000. |
+| 4 | `app/servidor_chat.py:64-67` laço em `_atender()` | `_atender` (uma por usuário) | No Espião, a thread responsável por aquele usuário lê até a quebra de linha e reconstrói a mensagem. Se o tipo estiver errado ou o texto vazio, a mensagem é descartada. |
+| 5 | `app/servidor_chat.py:68` | `_atender` | O Espião acrescenta a hora usando o relógio dele próprio. Assim todos veem a mesma hora, e o cliente não consegue forjá-la. |
+| 6 | `app/servidor_chat.py:70-71, 90-96` `_difundir()` | `_atender` | O Espião monta a mensagem final, com quem enviou, o texto e a hora, e a envia a todos os usuários conectados, dentro de um Lock. |
+| 7 | `app/janela_usuario.py:98-99` → `:123-132` | `_rede` → interface | Cada usuário recebe a mensagem, e a thread de rede avisa a interface por um sinal do Qt. A interface então escreve na tela, em azul se for a própria mensagem e em verde se for de outro usuário. |
+| 8 | `app/servidor_chat.py:72` `ao_mensagem` | `_atender` | Depois da retransmissão, o Espião entrega nome, texto e hora à própria interface. Isso é feito por um sinal do Qt, que leva o dado da thread de rede para a thread da interface do Espião. |
+| 9 | `app/janela_espiao.py:120-121` `inspecionar()` | Interface do Espião | A interface do Espião chama o detector para ver se o texto tem alguma palavra suspeita. |
+| 10 | `app/detector.py:12-19` `encontrar()` | Interface do Espião | O detector ignora maiúsculas e acentos e procura a palavra inteira. Assim, "arma" não é encontrada dentro de "armário". Ele devolve a lista de palavras suspeitas que achou. |
 
 **Caminho A: "ola" (nada suspeito)**
 
 | # | Arquivo : linha | O que faz |
 |---|---|---|
-| 11A | `app/janela_espiao.py:122-123, 129` | `achadas` vem vazia: o Espião só escreve a linha normal na própria tela. **Fim.** Nada sai para o RPC nem para o RabbitMQ. |
+| 11A | `app/janela_espiao.py:122-123, 129` | Nenhuma palavra suspeita foi encontrada, então o Espião apenas mostra a mensagem normal na própria tela. **Aqui termina o caminho:** nada vai para o RPC nem para o RabbitMQ. |
 
 **Caminho B: "tem uma bomba aqui" (suspeita)**
 
 | # | Arquivo : linha | Thread | O que faz |
 |---|---|---|---|
-| 11B | `app/janela_espiao.py:124-129` | Interface do Espião | `achadas = ["bomba"]`. A linha fica em vermelho com `⚠` e a palavra, e chama `publicador.publicar({"usuario","texto","hora","palavras"})`. |
-| 12 | `app/cliente_rpc.py:23-24` `publicar()` | Interface do Espião | Só põe o alerta numa `queue.Queue` local e **retorna**: a tela nunca espera pela rede. |
-| 13 | `app/cliente_rpc.py:26-34` `_trabalhar()` | Thread do RPC | Tira o alerta da fila e faz `remoto.publicar(notificacao)` por XML-RPC (porta 8000, timeout de 8 s). |
-| 14 | `app/servidor_rpc.py:19-22` `publicar()` | Servidor RPC (máquina do MOM) | Recebe o dicionário, chama `mom.publicar` e imprime `publicado no tópico: {...}`. |
-| 15 | `app/mom.py:31-44` `publicar()` | Servidor RPC | Conexão AMQP, garante exchange e fila, `confirm_delivery` e `basic_publish` com a chave `alerta.suspeito` e `Persistent`. |
-| 16 | RabbitMQ | Broker | O exchange `chat.monitoramento` compara a chave `alerta.suspeito` com o binding `alerta.#` e **copia o alerta** para `fila.<mediador>`, gravando em disco. |
-| 17 | `app/assinante.py:37-52` `_consumir()` | `Assinante` | O broker empurra a mensagem. Decodifica o JSON, emite o signal `alerta` e **só depois** faz `basic_ack`. |
-| 18 | `app/janela_mediador.py:75` `mostrar()` | Interface do Mediador | Insere a linha na tabela. |
+| 11B | `app/janela_espiao.py:124-129` | Interface do Espião | O detector achou uma palavra suspeita, por exemplo "bomba". O Espião pinta a linha de vermelho, com um aviso e a palavra encontrada, e entrega o alerta ao publicador, com usuário, texto, hora e palavras. |
+| 12 | `app/cliente_rpc.py:23-24` `publicar()` | Interface do Espião | O publicador apenas coloca o alerta em uma fila local e retorna na hora. Assim a tela nunca fica esperando pela rede. |
+| 13 | `app/cliente_rpc.py:26-34` `_trabalhar()` | Thread do RPC | Uma thread separada tira o alerta da fila e faz a chamada remota por XML-RPC ao servidor da máquina do MOM, na porta 8000, esperando no máximo 8 segundos. Se falhar, ela tenta de novo. |
+| 14 | `app/servidor_rpc.py:19-22` `publicar()` | Servidor RPC (máquina do MOM) | O servidor RPC recebe o alerta, pede ao módulo do MOM que o publique e escreve no terminal que o alerta foi publicado no tópico. |
+| 15 | `app/mom.py:31-44` `publicar()` | Servidor RPC | O servidor conecta ao RabbitMQ, garante que o tópico e a fila existem e pede ao broker uma confirmação de recebimento. Então publica o alerta com a chave `alerta.suspeito`, como mensagem persistente, ou seja, gravada em disco. |
+| 16 | RabbitMQ | Broker | O RabbitMQ compara a chave da mensagem com o padrão `alerta.#` de cada fila ligada ao tópico e copia o alerta para a fila de cada mediador inscrito, gravando em disco. |
+| 17 | `app/assinante.py:37-52` `_consumir()` | `Assinante` | O RabbitMQ empurra a mensagem para o Mediador, que decodifica o JSON e a envia à interface por um sinal do Qt. Só depois disso o Mediador confirma o recebimento, o chamado ack, e o RabbitMQ apaga a mensagem da fila. |
+| 18 | `app/janela_mediador.py:75` `mostrar()` | Interface do Mediador | A interface do Mediador insere o alerta como uma nova linha na tabela. |
 
 Falhas no caminho B: se o RPC falhar (por exemplo, erro 111 com o servidor RPC
 fora do ar), o Espião mostra "Falha no RPC... Nova tentativa em 3 s" e reenvia o
@@ -226,52 +226,52 @@ Usuário ─TCP:5000─► Espião ─XML-RPC:8000─► servidor RPC ─AMQP─
 
 | # | Arquivo : linha | Função | O que faz |
 |---|---|---|---|
-| 1 | `main.py:5` | `main()` | Lê o argumento (`mom`, `usuario`, `espiao`, `mediador`) e escolhe o papel. Cada papel é um **processo separado**. |
-| 2 | `main.py:7-10` | ramo `mom` | Roda o servidor RPC **sem importar o Qt**, porque a máquina remota não precisa de interface. |
-| 3 | `main.py:23` | `executar(Janela)` | Entrega a janela escolhida ao Qt. |
-| 4 | `app/ui.py:18` | `executar()` | Cria o `QApplication`, aplica o estilo, chama `janela.show()` e entra no laço de eventos (`app.exec()`, linha 24). |
-| 5 ⭐ | `app/servidor_rpc.py:12` | `main()` | Sobe o servidor do MOM. Define `publicar` (l.19) e `ping` (l.24), cria o `SimpleXMLRPCServer` em `0.0.0.0:8000` (l.28), registra as funções (l.29-30) e fica em `serve_forever()` (l.34). |
-| 6 ⭐ | `app/janela_espiao.py:81` | `alternar_servidor()` | Botão "Iniciar servidor". Cria o `ServidorChat` passando as funções de retorno (l.88), chama `iniciar(porta)` (l.91) e guarda a URL do RPC no publicador (l.96). |
-| 7 ⭐ | `app/servidor_chat.py:20` | `iniciar()` | `socket.create_server(("0.0.0.0", porta))` (l.22) e dispara a thread `_aceitar` (l.23). `0.0.0.0` aceita conexões de outras máquinas. |
-| 8 ⭐ | `app/servidor_chat.py:34` | `_aceitar()` | Laço de `accept()` (l.37). Para **cada conexão cria uma thread** `_atender` (l.40). |
+| 1 | `main.py:5` | `main()` | O programa lê o argumento da linha de comando, que pode ser mom, usuario, espiao ou mediador, e escolhe o papel. Cada papel é um processo separado. |
+| 2 | `main.py:7-10` | ramo `mom` | No papel mom, o programa sobe só o servidor RPC e nem carrega o Qt, porque a máquina remota do MOM não precisa de interface gráfica. |
+| 3 | `main.py:23` | `executar(Janela)` | Nos outros papéis, o programa entrega a janela escolhida ao Qt. |
+| 4 | `app/ui.py:18-24` | `executar()` | O Qt cria a aplicação, aplica o estilo visual, mostra a janela e entra no laço de eventos, que mantém a tela viva, atendendo cliques e sinais. |
+| 5 ⭐ | `app/servidor_rpc.py:12-34` | `main()` | Este é o servidor do MOM. Ele define duas funções disponíveis para chamada remota: publicar e ping, que só testa a conexão com o RabbitMQ. Cria o servidor XML-RPC escutando em qualquer interface, na porta 8000, registra as funções e fica atendendo chamadas para sempre. |
+| 6 ⭐ | `app/janela_espiao.py:81-96` | `alternar_servidor()` | Quando o Espião clica em Iniciar servidor, a janela cria o servidor de chat e passa a ele as funções de retorno, que são os sinais da interface. Depois manda o servidor escutar na porta escolhida e guarda o endereço do servidor RPC, para usar nos alertas. |
+| 7 ⭐ | `app/servidor_chat.py:20-24` | `iniciar()` | O servidor de chat abre um socket TCP escutando em 0.0.0.0, o que permite conexões vindas de outras máquinas, e dispara a thread que aceita os usuários. |
+| 8 ⭐ | `app/servidor_chat.py:34-41` | `_aceitar()` | Essa thread fica num laço esperando conexões. Para cada usuário que chega, ela cria uma nova thread só para atendê-lo. |
 
 ## Fase 2: Como um usuário entra
 
 | # | Arquivo : linha | Função | O que faz |
 |---|---|---|---|
-| 9 | `app/janela_usuario.py:72` | `alternar_conexao()` | Botão "Conectar". Valida o nome e inicia a thread `_rede` (l.82), para a interface não travar. |
-| 10 ⭐ | `app/janela_usuario.py:87` | `_rede()` | Thread do cliente: `create_connection` (l.90), envia `{"tipo":"entrar"}` (l.92) e fica num laço `for dados in receber(sock)` (l.98). Cada mensagem recebida vira um **signal** (`recebido.emit`, l.99). |
-| 11 ⭐ | `app/servidor_chat.py:43` | `_atender()` | Thread do servidor para aquele usuário. Lê a 1ª mensagem (l.47-48), valida o nome (l.49-51), e **dentro do Lock** recusa nome repetido (l.52-59). Se aceito, registra o log e chama `_anunciar` (l.61-62). |
-| 12 | `app/servidor_chat.py:83` | `_anunciar()` | Envia a todos o aviso "X entrou" e a lista de usuários atualizada. |
-| 13 ⭐ | `app/protocolo.py:18` / `:23` | `enviar()` / `receber()` | **Formato das mensagens.** `enviar`: JSON + `\n` (l.19-20). `receber`: gerador que lê **uma linha por vez** (`readline`, l.27) e devolve um dicionário. O TCP é um fluxo de bytes sem fronteira de mensagem, e o `\n` é o delimitador. |
+| 9 | `app/janela_usuario.py:72-85` | `alternar_conexao()` | Quando o usuário clica em Conectar, o programa confere se o nome foi preenchido e inicia uma thread de rede, para a interface não travar enquanto conecta. |
+| 10 ⭐ | `app/janela_usuario.py:87-102` | `_rede()` | Essa thread abre a conexão com o Espião, envia a mensagem de entrada com o nome e fica num laço lendo tudo o que o Espião mandar. Cada mensagem recebida vira um sinal do Qt, que leva o dado até a interface. |
+| 11 ⭐ | `app/servidor_chat.py:43-62` | `_atender()` | Esta é a thread do servidor dedicada àquele usuário. Ela lê a primeira mensagem e valida o nome. Dentro de um Lock, recusa o nome se ele já estiver em uso. Se aceitar, registra no log e avisa a todos que o usuário entrou. |
+| 12 | `app/servidor_chat.py:83-88` | `_anunciar()` | O Espião envia a todos o aviso de que o usuário entrou e a lista atualizada de quem está conectado. |
+| 13 ⭐ | `app/protocolo.py:18-32` | `enviar()` / `receber()` | Aqui está o formato das mensagens. Para enviar, o programa converte o dicionário em JSON e acrescenta uma quebra de linha no final. Para receber, lê uma linha por vez e converte de volta em dicionário. Isso é necessário porque o TCP é um fluxo de bytes, sem fronteira entre mensagens, e a quebra de linha serve de delimitador. |
 
 ## Fase 3: O caminho de uma mensagem (o miolo da apresentação)
 
 | # | Arquivo : linha | Função | O que faz |
 |---|---|---|---|
-| 14 | `app/janela_usuario.py:142` | `enviar()` | Monta `{"tipo":"msg","texto":...}` e manda pelo socket (l.147). |
-| 15 ⭐ | `app/servidor_chat.py:64-72` | laço em `_atender()` | Lê a mensagem, carimba a hora (l.68), **(1)** `_difundir` a todos (l.70) e **(2)** `ao_mensagem` para o Espião inspecionar (l.72). |
-| 16 ⭐ | `app/servidor_chat.py:90` | `_difundir()` | Percorre todos os sockets conectados e envia. Fica **dentro do Lock** (l.91), porque várias threads escrevem nos mesmos sockets. |
-| 17 | `app/janela_usuario.py:123` | `tratar()` | Recebe o signal e desenha a mensagem na tela. Usa `escape()` (l.129-132) para o texto não ser interpretado como HTML. |
-| 18 ⭐ | `app/janela_espiao.py:120` | `inspecionar()` | Chega aqui pelo signal `mensagem` (ponte da thread de rede para a thread da interface). Chama o detector (l.121). Se achou, pinta de vermelho (l.125-126) e chama `publicador.publicar` (l.127). |
-| 19 ⭐ | `app/detector.py:12` | `encontrar()` | Busca de **palavra inteira** com regex `(?<!\w)palavra(?!\w)` (l.18): "arma" não dispara em "armário". Antes, `normalizar` (l.6) põe em minúsculas e tira acentos (l.8-9). |
+| 14 | `app/janela_usuario.py:142-150` | `enviar()` | O programa monta o pacote com o tipo mensagem e o texto, e o envia pelo socket. |
+| 15 ⭐ | `app/servidor_chat.py:64-72` | laço em `_atender()` | A thread do usuário lê a mensagem e acrescenta a hora. Em seguida faz duas coisas, nesta ordem: primeiro difunde a mensagem a todos, depois avisa o Espião para inspecioná-la. |
+| 16 ⭐ | `app/servidor_chat.py:90-96` | `_difundir()` | O Espião percorre todos os sockets conectados e envia a mensagem a cada um. Tudo isso fica dentro de um Lock, porque várias threads escrevem nos mesmos sockets. |
+| 17 | `app/janela_usuario.py:123-132` | `tratar()` | Quando a mensagem chega, o sinal leva o dado à thread da interface, que a desenha na tela. O texto é escapado, para nunca ser interpretado como HTML. |
+| 18 ⭐ | `app/janela_espiao.py:120-129` | `inspecionar()` | A mensagem chega aqui por um sinal, que é a ponte entre a thread de rede e a thread da interface do Espião. A função chama o detector. Se ele achar palavra suspeita, a linha é pintada de vermelho e o alerta é entregue ao publicador. |
+| 19 ⭐ | `app/detector.py:6-19` | `encontrar()` | O detector procura a palavra inteira, usando uma expressão regular. Por isso "arma" não dispara dentro de "armário". Antes de comparar, ele passa tudo para minúsculas e remove os acentos. |
 
 ## Fase 4: Espião → MOM (RPC)
 
 | # | Arquivo : linha | Função | O que faz |
 |---|---|---|---|
-| 20 | `app/cliente_rpc.py:23` | `publicar()` | Só coloca o alerta numa `queue.Queue` (l.24) e retorna. A interface nunca espera pela rede. |
-| 21 ⭐ | `app/cliente_rpc.py:26` | `_trabalhar()` | Thread consumidora da fila local. Pega o alerta (l.29), abre um `ServerProxy` (l.32) e faz a **chamada remota** `remoto.publicar(notificacao)` (l.34). Se falhar, espera 3 s e **tenta de novo** (l.39-42), sem perder o alerta. |
-| 22 | `app/cliente_rpc.py:7` | `_ComTimeout` | Timeout de 8 s, para o RPC não ficar pendurado se o MOM sumir. |
-| 23 ⭐ | `app/servidor_rpc.py:19` | `publicar()` | Lado servidor do RPC. Recebe o dicionário e chama `mom.publicar` (l.20). Se o RabbitMQ falhar, a exceção volta ao cliente como `Fault`, e o Espião reenvia. |
+| 20 | `app/cliente_rpc.py:23-24` | `publicar()` | Esta função só coloca o alerta numa fila local e retorna na hora. A interface nunca espera pela rede. |
+| 21 ⭐ | `app/cliente_rpc.py:26-42` | `_trabalhar()` | Uma thread separada consome essa fila. Para cada alerta, ela abre um proxy para o servidor e faz a chamada remota publicar. Se falhar, espera 3 segundos e tenta de novo, sem perder o alerta. |
+| 22 | `app/cliente_rpc.py:7-11` | `_ComTimeout` | O cliente RPC tem um limite de 8 segundos de espera, para a chamada não ficar pendurada caso o MOM tenha sumido. |
+| 23 ⭐ | `app/servidor_rpc.py:19-22` | `publicar()` | Este é o lado servidor do RPC. Ele recebe o dicionário e chama a função que publica no MOM. Se o RabbitMQ falhar, o erro volta ao Espião como um Fault, e o Espião reenvia o alerta. |
 
 ## Fase 5: Armazenamento no MOM (RabbitMQ)
 
 | # | Arquivo : linha | Função | O que faz |
 |---|---|---|---|
-| 24 ⭐ | `app/mom.py:31` | `publicar()` | Abre conexão AMQP (l.32), **garante a fila** (l.37), liga `confirm_delivery` (l.38) para o broker confirmar o recebimento e faz `basic_publish` com `delivery_mode=Persistent` (l.39-44), que grava em disco. |
-| 25 ⭐ | `app/mom.py:22` | `declarar()` | Cria **exchange `topic` durável** (l.25), **fila durável** `fila.<nome>` (l.26) e o **binding** com o padrão `alerta.#` (l.27). |
-| 26 | `app/mom.py:6-8` | constantes | `TOPICO="chat.monitoramento"`, `CHAVE="alerta.suspeito"` (usada ao publicar), `PADRAO="alerta.#"` (usado ao assinar). |
+| 24 ⭐ | `app/mom.py:31-46` | `publicar()` | O servidor abre a conexão com o RabbitMQ, garante que a fila existe e liga a confirmação de entrega, para o broker confirmar que recebeu. Em seguida publica o alerta como mensagem persistente, o que faz o RabbitMQ gravá-la em disco. |
+| 25 ⭐ | `app/mom.py:22-28` | `declarar()` | Esta função cria a estrutura do tópico, caso ela ainda não exista: um exchange do tipo topic, que é durável, uma fila durável chamada fila ponto nome, e a ligação entre os dois, chamada binding, com o padrão `alerta.#`. |
+| 26 | `app/mom.py:6-8` | constantes | Aqui estão os nomes fixos: o tópico se chama `chat.monitoramento`, a chave usada ao publicar é `alerta.suspeito`, e o padrão usado ao assinar é `alerta.#`. |
 
 O alerta passa por exchange (tópico), routing key e fila, nesta ordem: o
 publicador entrega ao **exchange**, o exchange compara a **chave**
@@ -282,10 +282,10 @@ filas que casam.
 
 | # | Arquivo : linha | Função | O que faz |
 |---|---|---|---|
-| 27 | `app/janela_mediador.py:55` | `alternar()` | Botão "Assinar tópico". Cria o `Assinante` (l.62) e chama `start()` (l.65). |
-| 28 ⭐ | `app/assinante.py:19` | `run()` | Thread que conecta ao RabbitMQ (l.23), declara a mesma fila (l.26) e consome (l.28). Se cair, espera 3 s e reconecta (l.32-35). |
-| 29 ⭐ | `app/assinante.py:37` | `_consumir()` | `canal.consume` (l.40): o **broker empurra** as mensagens. Decodifica o JSON (l.46), entrega à interface (l.48) e só então faz `basic_ack` (l.52). **Sem o ack, a mensagem continua na fila.** |
-| 30 | `app/janela_mediador.py:75` | `mostrar()` | Signal na thread da interface: insere a linha na tabela (l.76-89). |
+| 27 | `app/janela_mediador.py:55-65` | `alternar()` | Quando o usuário clica em Assinar tópico, a janela cria o Assinante, passando a ele os sinais da interface, e o inicia como uma thread. |
+| 28 ⭐ | `app/assinante.py:19-35` | `run()` | Essa thread conecta ao RabbitMQ, declara a mesma fila e começa a consumir. Se a conexão cair, ela espera 3 segundos e reconecta sozinha. |
+| 29 ⭐ | `app/assinante.py:37-52` | `_consumir()` | O RabbitMQ empurra as mensagens para o Mediador. Cada uma é decodificada do JSON e entregue à interface. Só depois disso o Mediador confirma o recebimento, o chamado ack. Sem o ack, a mensagem continua na fila. |
+| 30 | `app/janela_mediador.py:75-90` | `mostrar()` | Na thread da interface, esta função insere uma nova linha na tabela, com hora, usuário, palavras e texto, e chama a atenção na barra de tarefas. |
 
 ## Mapa de threads (quem roda onde)
 
